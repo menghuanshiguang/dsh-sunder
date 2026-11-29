@@ -24,11 +24,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const RUNTIME = (process.env.DSH_RUNTIME_DIR ?? 'D:/DSHPC/resources/app/dsh').replaceAll('\\', '/');
-const anchor = `${RUNTIME}/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js`;
+// DSH_RUNTIME_DIR wins; otherwise try the desktop default and a local install.
+const RUNTIME = [process.env.DSH_RUNTIME_DIR, 'D:/DSHPC/resources/app/dsh', '/opt/dsh/nodejs-project']
+  .filter((value) => typeof value === 'string' && value.length > 0)
+  .map((value) => value.replaceAll('\\', '/'))
+  .find((dir) => existsSync(`${dir}/node_modules/@deepseek-ai/dsh-system-prompt/lib/index.js`));
 
-if (!existsSync(anchor)) {
-  console.log(`smoke: skipped (no DSH runtime at ${RUNTIME}; set DSH_RUNTIME_DIR to run it)`);
+if (RUNTIME === undefined) {
+  console.log('smoke: skipped (no DSH runtime found; set DSH_RUNTIME_DIR to run it)');
   process.exit(0);
 }
 
