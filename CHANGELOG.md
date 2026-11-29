@@ -34,8 +34,9 @@ All notable changes to **dsh-sunder** are recorded here. The format follows
 
 - **模型看到的 ≠ 日志记录的**：会话日志是原始请求，provider 收到的是多一条 user 消息的版本。要查注入
   文本用 `sunder_prompt section=boundary`。
-- **重建请求不再是 agent-loop 请求**：`isAgentLoopRequest()` 是按对象身份记账的 `WeakSet`，副本必然不在
-  集合里；全仓唯一消费者 `dsh-session-title` 因此不再为这类请求生成会话标题。
+- **重建请求不再是 agent-loop 请求（机制说明，不是功能代价）**：`isAgentLoopRequest()` 是按对象身份记账的
+  `WeakSet`（`dsh-llm/lib/index.js:407/426/436`），副本必然不在集合里；但唯一消费者 `dsh-session-title`
+  以 `{global: true, prepend: true}` 注册，在 sunder 之前已处理带标记的原始请求，**会话标题不受影响**。
 - **深冻结只对 loop 建的请求成立**：运行时不在瀑布入口冻结手搓请求；插件对两种都不改写，但这条保证来自
   代码而不是宿主。
 - 拒答判定是启发式：出现在按住窗口之外的拒答拦不到。

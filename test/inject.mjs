@@ -262,13 +262,37 @@ function stubCtx() {
   check(DEFAULTS.refusalHoldChars === 60, 'DEFAULTS.refusalHoldChars is 60', String(DEFAULTS.refusalHoldChars));
   check(Array.isArray(DEFAULTS.refusalPatterns) && DEFAULTS.refusalPatterns.length === 0, 'DEFAULTS.refusalPatterns is an empty array');
 
-  // Literal line check, not a YAML parse: the patch and the module must declare
-  // the same services, or cordis rejects the ctx.llm / ctx.agents reads.
-  const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8');
-  check(patch.includes('inject: [systemPrompt, llm, agents]') === true, 'cordis.patch.yml lists the same three services (literal line check)');
-  for (const key of ['injectBoundary', 'boundaryText', 'refusalReplay', 'refusalHoldChars', 'refusalPatterns']) {
-    check(patch.includes(`${key}:`) === true, `cordis.patch.yml carries ${key}`);
+  // A tiny line reader, not a YAML parser: whole-line comments are dropped first,
+  // so a commented-out key cannot satisfy the contract (a bare `includes()` can).
+  const readPatch = (text) => {
+    const entries = new Map();
+    for (const line of text.split('\n')) {
+      if (line.trimStart().startsWith('#')) continue;
+      const match = /^\s*([A-Za-z][A-Za-z0-9]*):\s*(.*?)\s*$/.exec(line);
+      if (match) entries.set(match[1], match[2]);
+    }
+    return entries;
+  };
+
+  const rawPatch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8');
+  const patch = readPatch(rawPatch);
+  check(patch.get('inject') === '[systemPrompt, llm, agents]', 'cordis.patch.yml lists the same three services', String(patch.get('inject')));
+  const expectedPatch = {
+    injectBoundary: 'true',
+    boundaryText: '""',
+    refusalReplay: 'true',
+    refusalHoldChars: '60',
+    refusalPatterns: '[]',
+  };
+  for (const [key, value] of Object.entries(expectedPatch)) {
+    check(patch.get(key) === value, `cordis.patch.yml sets ${key}: ${value}`, String(patch.get(key)));
   }
+
+  // Prove the check has teeth: commenting the line out must make it fail.
+  const commented = rawPatch.replace('inject: [systemPrompt, llm, agents]', '# inject: [systemPrompt, llm, agents]');
+  check(readPatch(commented).has('inject') === false, 'a commented-out inject line no longer satisfies the contract');
+  const commentedKey = rawPatch.replace('refusalHoldChars: 60', '# refusalHoldChars: 60');
+  check(readPatch(commentedKey).get('refusalHoldChars') === undefined, 'a commented-out config key no longer satisfies the contract');
 }
 
 console.log(failures === 0 ? '\ninject: OK' : `\ninject: ${failures} FAILURE(S)`);

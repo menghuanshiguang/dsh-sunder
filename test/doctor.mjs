@@ -186,12 +186,16 @@ const healthyDeps = {
     'DSH_PROFILE name is not resolved against the cwd',
     resolveProfileDir({}, { DSH_HOME: 'C:/fake-home', DSH_PROFILE: 'nightly' }),
   );
+  // `path.isAbsolute` is platform-specific: a Windows literal is a plain name on POSIX, so the
+  // fixture has to be an absolute path on the platform running the test.
+  const absoluteProfile = process.platform === 'win32' ? 'C:/elsewhere/profile' : '/srv/elsewhere/profile';
+  const explicitProfile = process.platform === 'win32' ? 'C:/explicit/profile' : '/srv/explicit/profile';
   check(
-    resolveProfileDir({}, { DSH_HOME: 'C:/fake-home', DSH_PROFILE: 'C:/elsewhere/profile' }) === 'C:/elsewhere/profile',
+    resolveProfileDir({}, { DSH_HOME: 'C:/fake-home', DSH_PROFILE: absoluteProfile }) === absoluteProfile,
     'absolute DSH_PROFILE is honoured as a path',
   );
   check(
-    resolveProfileDir({ profileDir: 'C:/explicit/profile' }, { DSH_PROFILE: 'desktop' }) === 'C:/explicit/profile',
+    resolveProfileDir({ profileDir: explicitProfile }, { DSH_PROFILE: 'desktop' }) === explicitProfile,
     '--profile wins over DSH_PROFILE',
   );
   check(

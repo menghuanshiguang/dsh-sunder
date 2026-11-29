@@ -351,7 +351,7 @@ withRefusalReplay(open, { holdChars, isRefusal, retry, onRefusal })
 | 回答开头被按住一小段 | 正常：窗口内还没判定 | 默认 60 字，`refusalHoldChars` 可调小 |
 | 拒答没被重放 | 拒答出现在窗口之外 | 已知启发式代价；调大窗口或加 `refusalPatterns` |
 | 日志里找不到注入消息 | 设计如此 | 用 `sunder_prompt section=boundary` |
-| 会话标题不再生成 | 副本丢了 `isAgentLoopRequest` 的 WeakSet 标记 | 已知代价；要标题就关 `injectBoundary` |
+| 排在我们之后的监听器认不出副本 | 副本不在 `AGENT_LOOP_REQUESTS`（`WeakSet`）里 | 机制说明，不是功能代价：`dsh-session-title` 以 `prepend` 注册、在 sunder 之前已处理原始请求，标题不受影响；今后若有按该标记拦截且排序在后的监听器才需要处理 |
 
 ## 8. 模块地图
 

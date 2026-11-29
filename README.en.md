@@ -362,11 +362,15 @@ Three concrete consequences:
 1. **The injected message is not in the log.** Replaying a conversation will not
    show the persona the model read. Use `sunder_prompt section=boundary` to see
    the exact text that would be injected, plus the retry note.
-2. **The rebuilt request is no longer an "agent-loop request".** The host tells
-   request origins apart with `isAgentLoopRequest()`, a `WeakSet` keyed by object
-   identity; a `{...options}` copy is never in that set. The only consumer in the
-   tree is `dsh-session-title`, so such requests stop triggering session-title
-   generation.
+2. **The rebuilt request is no longer an "agent-loop request" (a mechanism note,
+   not a functional cost).** The host tells request origins apart with
+   `isAgentLoopRequest()`, a `WeakSet` keyed by object identity
+   (`dsh-llm/lib/index.js:407/426/436`); a `{...options}` copy is never in that
+   set. The only consumer in the tree, `dsh-session-title`, registers with
+   `{global: true, prepend: true}` (`dsh-session-title/lib/index.js:252`) and has
+   already handled the **marked original request** before sunder runs, so
+   **session titles are unaffected**. The residual risk is a listener ordered
+   after ours that gates on the mark; no such listener exists today.
 3. **Deep-freezing is a property of loop-built requests, not of the waterfall.**
    The runtime does not freeze a hand-built request for you; the plugin never
    rewrites either kind, but that promise is kept by code.

@@ -13,7 +13,7 @@
  * rule is checked against the runtime instead of a copy of it.
  *
  * Run: node test/source.mjs
- * Env: DSH_RUNTIME_DIR (default D:/DSHPC/resources/app/dsh)
+ * Env: DSH_RUNTIME_DIR (auto-detects D:/DSHPC/resources/app/dsh, then /opt/dsh/nodejs-project)
  */
 
 import { existsSync } from 'node:fs';
@@ -25,7 +25,12 @@ import { pathToFileURL } from 'node:url';
 const home = mkdtempSync(join(tmpdir(), 'sunder-source-'));
 process.env.DSH_HOME = home;
 
-const runtimeDir = (process.env.DSH_RUNTIME_DIR ?? 'D:/DSHPC/resources/app/dsh').replaceAll('\\', '/');
+// DSH_RUNTIME_DIR wins; otherwise try the desktop default and a local install,
+// so this guard is not silently skipped on every non-Windows host.
+const runtimeDir = [process.env.DSH_RUNTIME_DIR, 'D:/DSHPC/resources/app/dsh', '/opt/dsh/nodejs-project']
+  .filter((value) => typeof value === 'string' && value.length > 0)
+  .map((value) => value.replaceAll('\\', '/'))
+  .find((dir) => existsSync(`${dir}/node_modules/@deepseek-ai/dsh-session-format-v3-to-v4/lib/index.js`)) ?? 'D:/DSHPC/resources/app/dsh';
 const formatEntry = `${runtimeDir}/node_modules/@deepseek-ai/dsh-session-format-v3-to-v4/lib/index.js`;
 
 const results = [];
@@ -140,7 +145,9 @@ if (existsSync(restoreEntry) && existsSync(eventTypesEntry)) {
     version: 4,
     id: 'sunder-warmup',
     createdAt: 1,
-    cwd: 'D:/dsh/win',
+    // Must be absolute for the v4 header validator; a Windows literal fails on POSIX before the
+    // relationship checks below can run, which silently turned this guard into a no-op.
+    cwd: process.cwd(),
     isSeeded: false,
     delegationDepth: 0,
     agentPreset: 'standard',
