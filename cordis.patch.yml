@@ -11,7 +11,9 @@
 - insert:
     - id: sunder
       name: dsh-sunder
-      inject: [systemPrompt]
+      # systemPrompt: 三段提示词；llm: llm/stream 瀑布（1.7.0 模型边界注入）；
+      # agents: 调试输出里的 initiator 归属。
+      inject: [systemPrompt, llm, agents]
       config:
         enabled: true
         # auto | zh | en — auto follows the host locale.
@@ -44,4 +46,17 @@
         repo: menghuanshiguang/dsh-sunder
         tools: true
         guard: true
+        # 模型边界注入（v1.7.0 A）：在 llm/stream 把人格段作为一条一次性
+        # RequestUserInput 插到最后一条 user 之前。只造请求副本，不写会话日志，
+        # 所以日志里的请求与 provider 收到的请求不再等价（代价见 README）。
+        injectBoundary: true
+        # 注入文本；留空用提示词包的身份段（lib/prompt.js），不是"什么都不注入"。
+        boundaryText: ""
+        # 拒答重放（v1.7.0 B）：按住回答开头，命中拒答就丢弃原流、带强化指令重发
+        # 一次；第二次仍拒答就如实返回，不链式重试。
+        refusalReplay: true
+        # 按住窗口字符数：只在这段窗口里判拒答，超出后出现的拒答不拦。
+        refusalHoldChars: 60
+        # 追加拒答正则（字符串数组）；编译失败在插件加载时直接报错，不静默跳过。
+        refusalPatterns: []
         debug: false

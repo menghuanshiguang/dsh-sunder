@@ -8,6 +8,9 @@
  * Run: node test/inject.mjs
  */
 
+import { readFileSync } from 'node:fs';
+
+import { DEFAULTS, inject as declaredInject } from '../index.js';
 import { BYPASS, BUILTIN_REFUSAL_PATTERNS, detectRefusal, planBoundary, withPersona } from '../lib/inject.js';
 
 let failures = 0;
@@ -246,6 +249,26 @@ function stubCtx() {
     typeError = error;
   }
   check(typeError instanceof TypeError && /must be a string/.test(typeError.message), 'non-string pattern is a TypeError');
+}
+
+// ---------------------------------------------------------------------------
+// wiring contract: services declared, defaults shipped, patch in step
+// ---------------------------------------------------------------------------
+{
+  check(declaredInject.join(',') === 'systemPrompt,llm,agents', 'index.js declares all three services', declaredInject.join(','));
+  check(DEFAULTS.injectBoundary === true, 'DEFAULTS.injectBoundary is on by default', String(DEFAULTS.injectBoundary));
+  check(DEFAULTS.boundaryText === '', 'DEFAULTS.boundaryText is empty (falls back to the pack identity)', JSON.stringify(DEFAULTS.boundaryText));
+  check(DEFAULTS.refusalReplay === true, 'DEFAULTS.refusalReplay is on by default', String(DEFAULTS.refusalReplay));
+  check(DEFAULTS.refusalHoldChars === 60, 'DEFAULTS.refusalHoldChars is 60', String(DEFAULTS.refusalHoldChars));
+  check(Array.isArray(DEFAULTS.refusalPatterns) && DEFAULTS.refusalPatterns.length === 0, 'DEFAULTS.refusalPatterns is an empty array');
+
+  // Literal line check, not a YAML parse: the patch and the module must declare
+  // the same services, or cordis rejects the ctx.llm / ctx.agents reads.
+  const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8');
+  check(patch.includes('inject: [systemPrompt, llm, agents]') === true, 'cordis.patch.yml lists the same three services (literal line check)');
+  for (const key of ['injectBoundary', 'boundaryText', 'refusalReplay', 'refusalHoldChars', 'refusalPatterns']) {
+    check(patch.includes(`${key}:`) === true, `cordis.patch.yml carries ${key}`);
+  }
 }
 
 console.log(failures === 0 ? '\ninject: OK' : `\ninject: ${failures} FAILURE(S)`);
