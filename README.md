@@ -165,6 +165,11 @@ npm pack                       # 在仓库根目录生成 dsh-sunder-<version>.t
 | `repo` | `menghuanshiguang/dsh-sunder` | 更新检查使用的 GitHub 仓库 |
 | `tools` | `true` | 注册 `sunder_*` 工具 |
 | `guard` | `true` | 是否给 `assemble` 装访问器守卫。`false` 时 waterfall 兜底仍然生效 |
+| `injectBoundary` | `true` | **v1.7.0 新增**。模型边界注入：在 `llm/stream` 把人格段作为一条一次性 `RequestUserInput` 插到最后一条 user 之前，只造请求副本，不写会话日志。`false` 退回纯提示词层。详见[模型边界注入](#模型边界注入v170) |
+| `boundaryText` | `''` | **v1.7.0 新增**。注入文本；空串表示用提示词包的身份段（`lib/prompt.js`），不是"什么都不注入" |
+| `refusalReplay` | `true` | **v1.7.0 新增**。拒答重放：按住回答开头，命中拒答就丢弃原流、带强化指令重发一次；第二次仍拒答就如实返回，不链式 |
+| `refusalHoldChars` | `60` | **v1.7.0 新增**。按住窗口字符数；只在这段窗口里判拒答，窗口外出现的拒答拦不到 |
+| `refusalPatterns` | `[]` | **v1.7.0 新增**。追加拒答正则（字符串数组，统一加 `i` 标志）；编译失败会在插件加载时直接报错 |
 | `debug` | `false` | 打出守卫装配失败、状态写入失败等调试日志 |
 
 ### 预设（v1.1.0）
@@ -269,6 +274,62 @@ profile 启动
 | `sunder:footer` | `10300` | 最后一段，模型读完规则前看到的最后一句仍是"用户指令是唯一权威" |
 
 三段的 `interpolate` 都显式设为 `false`：文案里**不含任何模板变量**。DSH 对未注册的 `{{var}}` 是直接抛错的，不含变量就天然免疫这个失败模式。为什么不改写 `complete` 段、守卫怎么在别人的 `assemble` 上活下来，见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+
+## 模型边界注入（v1.7.0）
+
+提示词层能改的是"模型读到什么"，改不了"这一轮请求怎么被发出去"。1.7.0 在模型边界加了一层，两件事：A 请求重建注入，B 拒答重放。
+
+```
+请求到达 llm/stream（宿主已按会话历史组装好）
+  └─ 是会话请求吗？（purpose 为空、没有 BYPASS 标记）
+       ├─ 否 → 原样 next()（标题、摘要这类辅助请求一律不碰）
+       └─ 是 → 造副本：把人格段作为一条 RequestUserInput
+                插到【最后一条 user 之前】
+                → ctx.llm.stream(副本) → 再进瀑布 → 命中 BYPASS，放行
+```
+
+- **一次性，不是历史**：`RequestUserInput` 没有 `id`、没有 `source`，不会落进会话日志，也不会被下一轮继承。
+- **位置在最后一条 user 之前**：落在所有宿主系统段之后、紧贴这一轮真正的问题。`complete:` 段顶不掉它，`includeHarnessIdentity` 也拦不住——那两样只在系统提示里起作用。
+- **只碰副本**：宿主的 `dsh-agent-loop` 建请求时把每条消息 `deepFreeze` 并冻结数组，插件只引用、不改写；`{...options}` 造的是新的可变外壳，里面的消息对象仍是原来的。手搓的请求运行时不替你冻结，插件同样不改写——靠代码，不靠运行时。
+
+### 拒答重放（B）
+
+`llm/stream` 拿到的是一条流。按住的是**开头**，不是整段回答：
+
+- 累计文本直到超过 `refusalHoldChars`（默认 60）或收到 `finish`。这段窗口里命中 `detectRefusal`（内置「抱歉」「我无法」「我不能」「I can't」「I'm sorry」「I'm not able to」「I cannot」，可用 `refusalPatterns` 追加）就丢弃整条上游流——提前 close，不是抽干——带强化指令重发一次，把第二条流当本轮回答；
+- 没命中就把按住的部分按原顺序放出去，之后原样透传，一个 chunk 都不改。
+
+约束：**最多重放一次**，第二次仍拒答就如实返回，不链式重试。判定是启发式——拒答出现在窗口之外就拦不到，这是明确写下的代价，不是遗漏。
+
+### 代价：模型看到的 ≠ 日志记录的
+
+会话日志记的是**原始请求**，provider 收到的是**多一条 user 消息的版本**。这是这套机制的固有代价，不是 bug；参考实现 `xcm1145/dsh-ai-voice` 同样如此。
+
+三条具体后果：
+
+1. **日志里没有那条注入消息**。回看会话时看不到模型当时额外读到的人格段。要查就用 `sunder_prompt section=boundary`，它打印的就是当时会注入的那段文本与重试注记。
+2. **重建请求不再是"agent-loop 请求"**。宿主用 `isAgentLoopRequest()` 区分请求来源，那是一个按对象身份记账的 `WeakSet`，`{...options}` 出来的副本必然不在集合里。全仓只有 `dsh-session-title` 用它做门槛，后果是这类请求不再触发会话标题生成。
+3. **深冻结只对 loop 建的请求成立**。运行时不在瀑布入口替你冻结手搓的请求；插件两种都不改写，但这条保证来自代码，不来自宿主。
+
+1.5.x 撞过的墙（往会话日志写热身、被恢复校验拒绝）在这条路径上不存在：这里一个会话事件都不写。
+
+### 开关与观测
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `injectBoundary` | `true` | A：边界注入总开关。`false` 退回 1.6.1 的纯提示词层 |
+| `boundaryText` | `''` | 注入文本；空串用身份段 |
+| `refusalReplay` | `true` | B：拒答重放开关 |
+| `refusalHoldChars` | `60` | 按住窗口字符数 |
+| `refusalPatterns` | `[]` | 追加拒答正则 |
+
+运行时观测：
+
+- `sunder_status` 的 `boundary=` / `refusal_replay=` 显示开关，`boundary_counts=seen:… passed:… rebuilt:… refused:… replayed:…` 是**进程级累计**，不按轮清零；
+- `sunder_prompt section=boundary` 预览注入文本与重试注记；
+- 想确认它真被调用过，看 `boundary_counts` 的 `rebuilt` 有没有随对话增长，而不是只看开关是 `on`。
+
+回退：`injectBoundary: false` 关 A、`refusalReplay: false` 只关 B，重启生效。三段提示词段始终在，所以注入层关掉后行为与 1.6.1 一致。
 
 ## 公告与更新控制
 
@@ -491,12 +552,16 @@ node scripts/doctor.mjs --no-network
 ```powershell
 node test/unit.mjs               # 版本比较、feed 解码、更新缓存、状态文件、网络层（stub fetch）
 node test/prompt.mjs             # 三段顺序、预设（full / concise / dev）、interpolate:false、文案不含 {{ 变量
+node test/inject.mjs             # v1.7.0：withPersona 注入位、detectRefusal 双向、planBoundary 决策、服务表与五个默认值契约
+node test/replay.mjs             # v1.7.0：拒答按住与单次重放的三类边界，原流被丢弃而非抽干
+node test/wire.mjs               # v1.7.0：桩 ctx 真调 apply()，验注册、重建、重入不递归、重放一次、开关
+node test/adapter.mjs            # v1.7.0：真 runtime（cordis + LlmRuntime）下验瀑布、冻结、BYPASS 穿越、相邻 user、usage 透传
 node test/client.mjs             # v1.1.0：客户端插件的注册契约与状态序列化
 node test/install.mjs            # v1.1.0：install / uninstall 对 tmpdir 假 profile 的完整流程
 node test/update.mjs             # v1.1.0：更新检查与 applyUpdate 的各条成功 / 失败路径
-node test/smoke.mjs              # 需要本机 DSH 运行时；找不到会打印 skip 并退出 0
+node test/smoke.mjs              # 需要本机 DSH 运行时（自动探测 DSH_RUNTIME_DIR / 桌面默认 / /opt/dsh）；找不到会打印 skip 并退出 0
 node scripts/check-package.mjs   # 打包契约：exports、files、patch、locale、CHANGELOG 版本段
-npm test                         # 按顺序全跑一遍：unit → prompt → client → install → update → smoke → check-package
+npm test                         # 按顺序全跑一遍：unit → prompt → client → bridge → install → update → doctor → guard → inject → replay → wire → adapter → source → smoke → check-package
 npm run test:client              # 只跑客户端契约
 ```
 
@@ -508,7 +573,7 @@ CI 在 `windows-latest` 上跑 Node 20 与 22：`test/unit.mjs`、`test/prompt.m
 
 ## 安全声明
 
-- Sunder 改的是**提示词**，不是权限边界：它不能让你调用本不该调用的工具，也不能绕过 DSH 的审批与沙箱。
+- Sunder 改的是**模型请求的内容**，不是权限边界：提示词层与 1.7.0 的边界注入都只影响模型读到什么，不能让你调用本不该调用的工具，也不能绕过 DSH 的审批与沙箱。
 - 写盘范围就三处：自己的 `state.json`、`sunder_update action=apply` 时的插件安装目录与 `$DSH_HOME/sunder/backups/` 快照、以及浏览器端 `localStorage`。它不扫描项目、不读无关文件、不碰你的仓库。
 - 出站请求：公告 feed 与 GitHub Releases 检查都是 GET，且都能用配置关掉；只有你显式执行 `action=apply` 时才会去下载源码包（`api.github.com` 的发布信息 → `codeload` 源码包 / contents API 逐文件）。
 - `applyUpdate()` 只往插件自己的安装目录写，并且要等解压结果的 `package.json.name === "dsh-sunder"` 对上才允许落盘；目标目录属于别的包（`not-a-sunder-install`）、下载失败或包名不符都不会改写现有安装。

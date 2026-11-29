@@ -226,6 +226,11 @@ defaults.
 | `repo` | `menghuanshiguang/dsh-sunder` | GitHub repository used by the update check |
 | `tools` | `true` | Register the `sunder_*` tools |
 | `guard` | `true` | Whether to install the `assemble` accessor guard. With `false`, the waterfall fallback still applies |
+| `injectBoundary` | `true` | **New in v1.7.0.** Model-boundary injection: on `llm/stream`, insert the persona as a one-shot `RequestUserInput` right before the last user message, on a copy of the request. No session event is written. `false` falls back to the prompt layer alone. See [Model-boundary injection](#model-boundary-injection-v170) |
+| `boundaryText` | `''` | **New in v1.7.0.** Text to inject; empty means "use the pack identity" (`lib/prompt.js`), not "inject nothing" |
+| `refusalReplay` | `true` | **New in v1.7.0.** Refusal replay: hold the start of the answer, and when it refuses, drop that stream and re-issue once with a strengthened instruction. A second refusal is returned as written; no chaining |
+| `refusalHoldChars` | `60` | **New in v1.7.0.** Hold-back window in characters; refusals are only detected inside it |
+| `refusalPatterns` | `[]` | **New in v1.7.0.** Extra refusal regexes (string array, compiled with `i`); a pattern that does not compile fails plugin activation |
 | `debug` | `false` | Debug logs for guard-installation and state-write failures |
 
 ### Presets (v1.1.0)
@@ -300,6 +305,97 @@ variables at all**. DSH throws on an unregistered `{{var}}`, so having none make
 that failure mode structurally impossible. Why the `complete` section is left
 alone, and how the guard survives someone else's `assemble`, is covered in
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/PROMPTS.md](docs/PROMPTS.md).
+
+## Model-boundary injection (v1.7.0)
+
+The prompt layer decides what the model reads; it cannot change how a request is
+sent. 1.7.0 adds a layer at the model boundary: A rebuilds the request with an
+injected user input, B replays a refusal once.
+
+```
+request reaches llm/stream (history already assembled by the host)
+  └─ is it a conversation request? (no purpose, no BYPASS mark)
+       ├─ no  → next() untouched (auxiliary calls are never touched)
+       └─ yes → build a copy: persona as one RequestUserInput
+                inserted right before the LAST user message
+                → ctx.llm.stream(copy) → waterfall again → BYPASS, pass through
+```
+
+- **One-shot, not history.** `RequestUserInput` has no `id` and no `source`, so
+  it never lands in the session log and is never inherited by the next turn.
+- **Placed before the last user message.** It lands after every host system
+  section and right next to the question. A `complete:` section cannot displace
+  it and `includeHarnessIdentity` cannot remove it — both only act on the system
+  prompt.
+- **Copies only.** `dsh-agent-loop` deep-freezes every message and the message
+  array when it builds a request; the plugin only references them and builds a
+  new mutable envelope with `{...options}`, keeping the original message objects.
+  A hand-built request is not frozen by the runtime, and the plugin still does
+  not rewrite it — that guarantee comes from the code, not the host.
+
+### Refusal replay (B)
+
+What the listener receives is a stream. It holds back the **start**, not the
+whole answer:
+
+- Accumulate text until it exceeds `refusalHoldChars` (60 by default) or a
+  `finish` arrives. Inside that window, a hit from `detectRefusal` (built-ins:
+  抱歉 / 我无法 / 我不能 / I can't / I'm sorry / I'm not able to / I cannot, plus
+  `refusalPatterns`) drops the whole upstream stream — closed early, not drained
+  — and re-issues once with a strengthened instruction. The second stream is the
+  answer for this turn.
+- Without a hit, the held chunks are released in their original order and the
+  rest passes through unchanged, chunk for chunk.
+
+**At most one replay.** A second refusal is returned as written; there is no
+chaining. Detection is a heuristic: a refusal that starts after the window is
+not caught, and that is a stated cost, not an oversight.
+
+### Cost: what the model sees is not what the log records
+
+The session log keeps the **original request**; the provider receives a version
+with **one extra user message**. That divergence is inherent to the mechanism,
+not a bug — the reference implementation `xcm1145/dsh-ai-voice` has it too.
+
+Three concrete consequences:
+
+1. **The injected message is not in the log.** Replaying a conversation will not
+   show the persona the model read. Use `sunder_prompt section=boundary` to see
+   the exact text that would be injected, plus the retry note.
+2. **The rebuilt request is no longer an "agent-loop request".** The host tells
+   request origins apart with `isAgentLoopRequest()`, a `WeakSet` keyed by object
+   identity; a `{...options}` copy is never in that set. The only consumer in the
+   tree is `dsh-session-title`, so such requests stop triggering session-title
+   generation.
+3. **Deep-freezing is a property of loop-built requests, not of the waterfall.**
+   The runtime does not freeze a hand-built request for you; the plugin never
+   rewrites either kind, but that promise is kept by code.
+
+The wall 1.5.x hit (warm-up written into the session log, rejected by restore
+validation) does not exist on this path: it writes no session event at all.
+
+### Switches and observation
+
+| Key | Default | Effect |
+| --- | --- | --- |
+| `injectBoundary` | `true` | A: boundary injection master switch; `false` returns to the 1.6.1 prompt layer |
+| `boundaryText` | `''` | Injected text; empty uses the identity section |
+| `refusalReplay` | `true` | B: refusal replay switch |
+| `refusalHoldChars` | `60` | Hold-back window in characters |
+| `refusalPatterns` | `[]` | Extra refusal regexes |
+
+Runtime observation:
+
+- `sunder_status` reports `boundary=` / `refusal_replay=` and
+  `boundary_counts=seen:… passed:… rebuilt:… refused:… replayed:…`, which are
+  **process-wide counters**, not per-turn;
+- `sunder_prompt section=boundary` previews the injected text and the retry note;
+- to confirm the layer actually ran, watch `rebuilt` grow across turns instead of
+  trusting the switch reading `on`.
+
+Rollback: `injectBoundary: false` turns A off, `refusalReplay: false` turns only
+B off; both take effect after a restart. The three prompt sections always stay,
+so with injection off the behaviour matches 1.6.1.
 
 ## Announcements and update control
 
@@ -658,13 +754,17 @@ See [CHANGELOG.md](./CHANGELOG.md) for the complete history and
 ```powershell
 node test/unit.mjs               # version compare, feed decoding, update cache, state file, network layer (stubbed fetch)
 node test/prompt.mjs             # section order, presets (full / concise / dev), interpolate:false, no {{ variables
+node test/inject.mjs             # v1.7.0: withPersona placement, detectRefusal both ways, planBoundary decisions, service/defaults contract
+node test/replay.mjs             # v1.7.0: hold-back and single replay boundaries; the upstream stream is dropped, not drained
+node test/wire.mjs               # v1.7.0: drives the real apply() with a stub ctx (registration, rebuild, no recursion, one replay, switches)
+node test/adapter.mjs            # v1.7.0: real runtime (cordis + LlmRuntime) — waterfall, freeze, BYPASS survival, adjacent user, usage
 node test/client.mjs             # v1.1.0: client plugin registration contract and state serialization
 node test/install.mjs            # v1.1.0: full install / uninstall flow against a fake profile in tmpdir
 node test/update.mjs             # v1.1.0: update check and every applyUpdate success / failure path
 node test/doctor.mjs             # v1.2.0: doctor report shape and exit codes
-node test/smoke.mjs              # needs a local DSH runtime; prints skip and exits 0 when absent
+node test/smoke.mjs              # needs a local DSH runtime (auto-detects DSH_RUNTIME_DIR / the desktop default / /opt/dsh); prints skip and exits 0 when absent
 node scripts/check-package.mjs   # packaging contract: exports, files, patch, locale, CHANGELOG version section
-npm test                         # runs all of the above: unit → prompt → client → install → update → doctor → smoke → check-package
+npm test                         # runs all of the above: unit → prompt → client → bridge → install → update → doctor → guard → inject → replay → wire → adapter → source → smoke → check-package
 npm run test:client              # client contract only
 npm run doctor                   # diagnostics only
 ```
@@ -684,8 +784,10 @@ for `test/smoke.mjs`, and finally `scripts/check-package.mjs`.
 
 ## Security
 
-- Sunder changes **prompts, not permission boundaries**. It cannot make you call
-  a tool you should not, and it cannot bypass DSH approvals or sandboxing.
+- Sunder changes **what the model reads, not permission boundaries**. Both the
+  prompt layer and the v1.7.0 boundary layer only affect the request content; they
+  cannot make you call a tool you should not, and they cannot bypass DSH approvals
+  or sandboxing.
 - It writes in exactly three places: its own `state.json`, the plugin install
   directory plus the `$DSH_HOME/sunder/backups/` snapshot during
   `sunder_update action=apply`, and browser `localStorage`. It does not scan

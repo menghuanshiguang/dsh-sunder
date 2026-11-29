@@ -18,6 +18,7 @@ package.json ───►│ dsh.profile.bundles = [dsh-base, dsh-web-app, …, 
                                  │  ├─ systemPrompt.section × 3   （interpolate:false）
                                  │  ├─ ctx.systemPrompt.context × 2（公告、更新提醒）
                                  │  ├─ ctx.tools.register × 3~5
+                                 │  ├─ ctx.on('llm/stream')：边界注入 / 拒答重放（v1.7.0）
                                  │  ├─ assemble guard（Symbol.for 访问器）
                                  │  └─ setInterval：公告/更新巡检
                                  ▼
@@ -286,11 +287,78 @@ applyUpdate
 | `preset` 拼错 | `resolvePreset()` 回落 `full`，每个未知名字警告一次 | 仍是完整规则，日志里有一行 warning |
 | `enabled: false` | `apply` 提前返回，不注册任何东西 | 插件在，但完全没效果（这是开关，不是故障） |
 
-## 7. 模块地图
+## 7. 模型边界注入（v1.7.0）
+
+### 挂载点
+
+`llm.stream(options)` 的最后一步是宿主自己的瀑布：
+
+```js
+// @deepseek-ai/dsh-llm/lib/index.js:2508
+return this.ctx.waterfall(this, 'llm/stream', options, () => this.adapterStream(options, prepared));
+```
+
+监听器签名 `(options, next) => AsyncIterable<StreamChunk>`：返回自己的流就顶掉后面整条链，调用 `next()` 就放行。sunder 在 `apply()` 的同步段里注册（`index.js:412`），只对**会话请求**动手——`purpose === undefined` 且没有 `BYPASS` 标记。
+
+### 重入
+
+`ctx.llm.stream(rebuilt)` 会再撞一次同一个瀑布；监听器若对重建请求再次重建，就是无限递归。标记用 `Symbol.for('dsh-sunder.llmBypass')`：
+
+- 不用模块级布尔：插件可能被加载两次，不同 scope 不共享模块变量；
+- `Symbol.for` 的键在全局符号表里唯一，两次加载拿到同一个键；
+- 重建时 `rebuilt[BYPASS] = true`，`{...options}` 会把这个自有 symbol 属性一并复制，所以再进瀑布时读得到。
+
+真 runtime 实测（`test/adapter.mjs`）：一次会话请求 → 瀑布入口 2 次、adapter 调用 1 次，且 adapter 收到的对象**就是**瀑布第二个入口那个对象（`seen === entries[1]`），没有经过序列化。
+
+### 冻结：到哪一步为止
+
+| 对象 | 谁冻的 | 结果 |
+| --- | --- | --- |
+| agent-loop 建的请求 | `dsh-agent-loop` 建请求时 `deepFreeze(每条消息)` + 冻结数组 + `Object.freeze(整体)` | 到达 `llm/stream` 时已冻结，改一下就抛 |
+| 手搓的请求（直接 `ctx.llm.stream({…})`） | 没人 | 不冻结；插件同样只引用、不改写 |
+| 重建的副本 | 没人 | 可变外壳，`messages` 是新数组，里面仍是原消息对象 |
+
+所以「只能造副本」对 loop 路径是硬约束，对手搓路径是自觉约束——代码里不写 `options.x = …`，两种都不破。
+
+### 决策与流水线
+
+```
+planBoundary(options, { personaText, injectBoundary })
+  purpose !== undefined → pass
+  options[BYPASS]       → pass
+  injectBoundary=false  → pass
+  personaText 空        → pass
+  messages 不是数组      → pass
+  否则                   → { pass:false, options: 副本 + BYPASS }
+
+withRefusalReplay(open, { holdChars, isRefusal, retry, onRefusal })
+  open() → holdbackStream 按住开头
+    命中拒答 → onRefusal() 一次、丢弃上游（提前 close，不抽干）、retry() 一次
+    未命中   → 原序放出、余下逐块透传
+```
+
+拒答判定只看按住窗口内的累计文本；`finish` 不带文本也放行。第二次仍拒答不再重试，也不链式。
+
+### 计数器
+
+`runtime.boundary = { seen, passed, rebuilt, refused, replayed }`，进程级累计，`sunder_status` 的 `boundary_counts=` 原样输出。它是「这一层有没有真被调用」的唯一现场证据——开关显示 `on` 不等于跑过。
+
+### 失败模式
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| 插件加载即报 `refusalPatterns:` | 配置里的正则编译失败 | 改配置；错误信息带出错的模式串 |
+| 回答开头被按住一小段 | 正常：窗口内还没判定 | 默认 60 字，`refusalHoldChars` 可调小 |
+| 拒答没被重放 | 拒答出现在窗口之外 | 已知启发式代价；调大窗口或加 `refusalPatterns` |
+| 日志里找不到注入消息 | 设计如此 | 用 `sunder_prompt section=boundary` |
+| 会话标题不再生成 | 副本丢了 `isAgentLoopRequest` 的 WeakSet 标记 | 已知代价；要标题就关 `injectBoundary` |
+
+## 8. 模块地图
 
 | 文件 | 职责 | 主要导出 |
 | --- | --- | --- |
 | `index.js` | 插件入口：读配置、建段、装守卫、注册工具、后台检查、状态持久化 | `name`、`inject`、`apply`、`VERSION` |
+| `lib/inject.js` | 模型边界注入的纯函数层（v1.7.0）：注入位、拒答判定、按住、单次重放、瀑布决策 | `BYPASS`、`HOLD_CHARS`、`withPersona()`、`detectRefusal()`、`holdbackStream()`、`withRefusalReplay()`、`planBoundary()` |
 | `lib/prompt.js` | 文案与预设 | `PROMPT_VERSION`、`SECTION_ORDERS`、`PRESET_NAMES`、`PRESET`、`resolvePreset()`、`buildPrompt()`、`promptSections()` |
 | `lib/announcements.js` | feed 解码、镜像链、筛选与渲染 | `DEFAULT_FEED`、`DEFAULT_FEED_MIRRORS`、`fetchAnnouncements()`、`selectAnnouncements()`、`renderAnnouncements()` |
 | `lib/update.js` | Releases 查询、缓存、自更新 | `DEFAULT_REPO`、`fetchLatestRelease()`、`checkForUpdate()`、`applyUpdate()`、`isCacheFresh()` |
@@ -307,7 +375,7 @@ applyUpdate
 | `scripts/release.mjs` | 发版：bump、CHANGELOG、tag、Release | —— |
 | `scripts/publish-api.mjs` | 无 git 推送时的 API 发布（树/提交/ref/tag/Release） | —— |
 | `scripts/check-package.mjs` | 打包契约检查 | —— |
-| `test/*.mjs` | 单元、提示词、客户端、host 桥、安装、更新、doctor、守卫、冒烟 | —— |
+| `test/*.mjs` | 单元、提示词、客户端、host 桥、安装、更新、doctor、守卫、注入、重放、接线、真 runtime 适配器、冒烟 | —— |
 
 ## 相关文档
 

@@ -6,6 +6,45 @@ All notable changes to **dsh-sunder** are recorded here. The format follows
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-11-29
+
+### Added
+
+- **模型边界注入（A）**：在 `llm/stream` 瀑布把人格段作为一条一次性 `RequestUserInput` 插到**最后一条
+  user 消息之前**，再用 `ctx.llm.stream()` 发出重建后的请求。注入消息没有 `id`、没有 `source`，不写任何
+  会话事件，下一轮也不继承。重入靠 `Symbol.for('dsh-sunder.llmBypass')` 标记，不用模块级变量。
+- **拒答重放（B）**：按住回答开头（默认 60 字，或收到 `finish`），命中拒答就丢弃整条上游流（提前 close，
+  不抽干），带强化指令重发**一次**；第二次仍拒答如实返回，不链式重试。内置七条拒答模式
+  （`抱歉` / `我无法` / `我不能` / `I can't` / `I'm sorry` / `I'm not able to` / `I cannot`），
+  `refusalPatterns` 可追加正则，编译失败在插件加载时直接报错。
+- **配置**：`injectBoundary`、`boundaryText`、`refusalReplay`、`refusalHoldChars`、`refusalPatterns`。
+- **观测**：`sunder_status` 新增 `boundary=` / `refusal_replay=` / `boundary_counts=`
+  （`seen/passed/rebuilt/refused/replayed`，进程级累计）；`sunder_prompt section=boundary` 预览注入
+  文本与重试注记。
+- **测试**：`test/inject.mjs`、`test/replay.mjs`、`test/wire.mjs`（桩 ctx 真调 `apply()`）、
+  `test/adapter.mjs`（真 cordis + 真 `LlmRuntime` + 记录型 adapter，不联网）。
+
+### Changed
+
+- `inject` 由 `['systemPrompt']` 扩为 `['systemPrompt', 'llm', 'agents']`，`cordis.patch.yml` 同步。
+- `test/smoke.mjs` 自动探测本机 DSH 运行时（`DSH_RUNTIME_DIR` → 桌面默认 → `/opt/dsh/nodejs-project`），
+  不再只认 Windows 默认路径。
+
+### Cost（如实记录）
+
+- **模型看到的 ≠ 日志记录的**：会话日志是原始请求，provider 收到的是多一条 user 消息的版本。要查注入
+  文本用 `sunder_prompt section=boundary`。
+- **重建请求不再是 agent-loop 请求**：`isAgentLoopRequest()` 是按对象身份记账的 `WeakSet`，副本必然不在
+  集合里；全仓唯一消费者 `dsh-session-title` 因此不再为这类请求生成会话标题。
+- **深冻结只对 loop 建的请求成立**：运行时不在瀑布入口冻结手搓请求；插件对两种都不改写，但这条保证来自
+  代码而不是宿主。
+- 拒答判定是启发式：出现在按住窗口之外的拒答拦不到。
+
+### Not changed
+
+- 三段提示词的位置与 order（`-100000` / `10150` / `10300`）冻结。
+- C（真实热身）仍未做：1.5.x 往会话日志写事件的做法已被恢复校验证明不可行，1.6.1 的 footer 文案保留。
+
 ## [1.6.1] - 2026-10-22
 
 ### Fixed

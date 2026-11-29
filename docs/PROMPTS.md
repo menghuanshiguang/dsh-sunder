@@ -128,7 +128,8 @@ sunder_prompt { "language": "zh", "preset": "dev", "section": "rules" }
 ```
 
 参数：`language`（`zh` / `en`）、`preset`（`full` / `concise` / `dev`）、
-`section`（`all`（默认）/ `identity` / `rules` / `footer`）。输出按段打印，每段带标题与 order：
+`section`（`all`（默认）/ `identity` / `rules` / `footer` / `card` / `warmup` / `boundary`）。
+输出按段打印，每段带标题与 order；`boundary` 打印的是 v1.7.0 在模型边界注入的那条消息与重试注记：
 
 ```
 ## 每轮规则卡：`messages` 里的那一张
@@ -179,6 +180,21 @@ developer / system 角色的注入通道。代价是模型会把这张卡读成"
 `thinkHeader` 和宿主的 reasoning 回放是两件事：`thinkingAsText` 决定 reasoning 块怎么以文本
 形式回放；`thinkHeader` 只要求回复以某一行开头。宿主提供前者时优先用宿主机制，`thinkHeader`
 是宿主不提供时的兜底。
+
+## 边界注入（v1.7.0）：三段与它是什么关系
+
+v1.7.0 之后，模型读到的 Sunder 内容有两个来源，生效位置不同：
+
+| 层 | 何时生效 | 在请求里的位置 | 会不会被挤掉 |
+| --- | --- | --- | --- |
+| 系统提示三段（identity / rules / footer） | 每轮组装系统提示 | 系统槽位，order `-100000` / `10150` / `10300` | 会被别的插件的 `complete:` 段整体替换（assemble guard 负责夺回）；`includeHarnessIdentity` 只影响宿主身份段 |
+| 边界注入（`boundaryText`，默认取 identity 文案） | 请求组装完成后、发往 provider 之前 | `messages` 数组里，最后一条 user 之前 | 不能。它在 messages 里，系统提示层的任何机制都碰不到它 |
+
+三段本身没变：identity 声明谁在回答，rules 给工作方式，footer 收尾。它们仍然注册、仍然排序、仍然被 `test/prompt.mjs` 断言。边界注入关掉（`injectBoundary: false`）时，行为回到 1.6.1。
+
+边界层不是「第四段提示词」：它是一条 `RequestUserInput`，一次性、不写会话日志、下一轮不继承。`sunder_prompt { "section": "boundary" }` 打印的就是它，以及拒答重放时追加的那句重试注记。
+
+为什么不干脆删掉三段只留边界层：不是所有请求都走会话的 `llm/stream` 路径（一次性调用、被别的插件接管、宿主换路径都会绕开），三段是兜底。两层都在是双保险，不是重复。
 
 ## identity (order -100000)
 …
