@@ -6,6 +6,17 @@ All notable changes to **dsh-sunder** are recorded here. The format follows
 
 ## [Unreleased]
 
+### Known items carried from the 1.7.0 release review
+
+- `npm test` was never executed by npm itself on this host (no npm binary). The 14 suites in
+  `scripts.test` were run as the same command list and every one exited 0 (764 assertions);
+  CI is the first place the real `npm test` command runs.
+- Publishing used a one-off credential-bearing push URL: this host's git build has no
+  `credential` subcommand (`git: 'credential' is not a git command`), and both
+  `credential.helper` and `http.extraHeader` returned `Authentication failed`. `git remote -v`
+  and `git config -l` carry no token; the PAT used for that push passed through a command
+  line, so rotate it.
+
 ## [1.7.0] - 2026-11-29
 
 ### Added
